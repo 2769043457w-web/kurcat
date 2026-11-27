@@ -808,6 +808,142 @@ class CatAudio {
   }
 
   /**
+   * Punchy cute desk-slam thump for DaFeiYu's rage desk-slam animation.
+   */
+  public playDeskSlam(intensity = 1): void {
+    const ctx = this.getReadyContext();
+    if (!ctx) return;
+
+    const amp = Math.max(0.3, Math.min(1.2, intensity));
+    try {
+      const t0 = ctx.currentTime + 0.004;
+      // Low-end resonant desk thump
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(148, t0);
+      osc.frequency.exponentialRampToValueAtTime(48, t0 + 0.13);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.16 * amp, t0 + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.18);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          g.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+
+      // Crisp short desk slap transient
+      const dur = 0.065;
+      const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.016));
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(620, t0);
+      bp.Q.setValueAtTime(1.1, t0);
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.11 * amp, t0);
+      ng.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(bp);
+      bp.connect(ng);
+      ng.connect(ctx.destination);
+      src.start(t0);
+      src.stop(t0 + dur + 0.01);
+      src.onended = () => {
+        try {
+          src.disconnect();
+          bp.disconnect();
+          ng.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // Never throw on blocked autoplay or missing audio hardware
+    }
+  }
+
+  /**
+   * Tiny watery "bloop/pop" when DaFeiYu's sleep bubble pops on wake-up.
+   */
+  public playBubblePop(): void {
+    const ctx = this.getReadyContext();
+    if (!ctx) return;
+
+    try {
+      const t0 = ctx.currentTime + 0.005;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(420, t0);
+      osc.frequency.exponentialRampToValueAtTime(980, t0 + 0.055);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.065, t0 + 0.009);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.07);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.085);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          g.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // Never throw on blocked autoplay or missing audio hardware
+    }
+  }
+
+  /**
+   * Gentle sleepy descending hum when DaFeiYu wakes up and yawns.
+   */
+  public playYawnChime(): void {
+    const ctx = this.getReadyContext();
+    if (!ctx) return;
+
+    try {
+      const t0 = ctx.currentTime + 0.01;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(520, t0);
+      osc.frequency.linearRampToValueAtTime(590, t0 + 0.16);
+      osc.frequency.exponentialRampToValueAtTime(340, t0 + 0.52);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.045, t0 + 0.12);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.56);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.6);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          g.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // Never throw on blocked autoplay or missing audio hardware
+    }
+  }
+
+  /**
    * Soft, cozy synthesized notification chime for AI Companion events (done / waiting / error).
    * Respects the global sound toggle and leaves zero persistent audio nodes behind.
    */

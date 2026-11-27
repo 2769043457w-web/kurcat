@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>🐳 大肥鱼二创动作调试台 — KuroCat</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+        background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0f172a 75%);
+        color: #f1f5f9;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        gap: 16px;
+        user-select: none;
+      }
+      .stage-card {
+        position: relative;
+        width: 580px;
+        height: 470px;
+        border-radius: 22px;
+        background:
+          radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.14), transparent 68%),
+          rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+        overflow: hidden;
+      }
+      #pet-canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .hud {
+        position: absolute;
+        top: 12px;
+        left: 14px;
+        right: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12.5px;
+        color: #cbd5e1;
+        pointer-events: none;
+        z-index: 2;
+      }
+      #status-badge {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .meter-wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        white-space: nowrap;
+        flex-shrink: 0;
+        background: rgba(15, 23, 42, 0.78);
+        padding: 5px 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+      }
+      .meter-bar {
+        width: 88px;
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
+        overflow: hidden;
+      }
+      .meter-fill {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #38bdf8, #fb7185, #ef4444);
+        transition: width 0.08s linear;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        justify-content: center;
+        max-width: 720px;
+      }
+      button {
+        padding: 9px 15px;
+        border-radius: 11px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(30, 41, 59, 0.88);
+        color: #f8fafc;
+        font-size: 13.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+      }
+      button:hover {
+        background: rgba(51, 65, 85, 0.95);
+        border-color: rgba(125, 211, 252, 0.6);
+        transform: translateY(-1px);
+      }
+      button:active {
+        transform: translateY(1px);
+      }
+      button.primary {
+        background: linear-gradient(135deg, #0284c7, #2563eb);
+        border-color: rgba(125, 211, 252, 0.5);
+      }
+      button.danger {
+        background: linear-gradient(135deg, #e11d48, #be123c);
+        border-color: rgba(253, 164, 175, 0.5);
+      }
+      .tip {
+        font-size: 12.5px;
+        color: #94a3b8;
+        text-align: center;
+        line-height: 1.6;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage-card" id="stage">
+      <div class="hud">
+        <span id="status-badge">🐳 大肥鱼已就绪（直接敲键盘 / 移动鼠标 / 摸头试试！）</span>
+        <div class="meter-wrap">
+          <span>💢 打字暴怒值</span>
+          <div class="meter-bar"><div class="meter-fill" id="rage-fill"></div></div>
+          <span id="rage-pct">0%</span>
+        </div>
+      </div>
+      <canvas id="pet-canvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="btn-sleep">💤 立即睡着吐泡泡</button>
+      <button class="primary" id="btn-wake-yawn">🥱 唤醒并打哈欠</button>
+      <button id="btn-yawn">😮 单独打哈欠</button>
+      <button class="danger" id="btn-rage">💢 立即拍桌暴怒</button>
+      <button id="btn-auto-type">⌨️ 模拟狂敲键盘攒怒气</button>
+      <button id="btn-pet">💙 摸头安抚消气</button>
+      <button id="btn-layout">🔄 切换 65% / 108 键</button>
+    </div>
+
+    <div class="tip">
+      自动触发规则：① 静置不动约 20 秒会自动睡着并随呼吸鼓睡泡+飘水泡；睡着时敲键或点唤醒会「啵」地破泡并伸懒腰打哈欠（带困困眼角泪珠）<br />
+      ② 连续打字超过约 6–10 秒且累计敲击满暴怒条后，会爆发三连重拳+鲸鱼尾拍桌震飞键鼠，随后气鼓鼓冒白烟（摸头可秒消气！）
+    </div>
+
+    <script type="module" src="/src/dafeiyuPreviewMain.ts"></script>
+  </body>
+</html>

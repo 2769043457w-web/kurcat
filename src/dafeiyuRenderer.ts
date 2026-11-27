@@ -23,11 +23,18 @@ export interface DaFeiYuLayout {
   privacyTypingAt: number;
   is108: boolean;
   peekAmount?: number;
+  asleep?: boolean;
+  sleepAmount?: number;
+  onDeskSlam?: (strength: number) => void;
+  onBubblePop?: () => void;
+  onYawnStart?: () => void;
 }
 
 interface HandState {
   x: number;
   y: number;
+  vx: number;
+  vy: number;
   tx: number;
   ty: number;
   lastAt: number;
@@ -40,6 +47,7 @@ interface WaterRipple {
   y: number;
   r: number;
   life: number;
+  color?: string;
 }
 
 interface FloatingParticle {
@@ -48,7 +56,10 @@ interface FloatingParticle {
   vx: number;
   vy: number;
   life: number;
-  kind: 'heart' | 'drop';
+  maxLife?: number;
+  size?: number;
+  phase?: number;
+  kind: 'heart' | 'drop' | 'bubble' | 'z' | 'anger' | 'spark' | 'steam';
 }
 
 /**
@@ -88,11 +99,25 @@ export class DaFeiYuRenderer {
   private bodyTiltVel = 0;
   private bodyTiltTarget = 0;
   private bodyDiveY = 0;
+  private bodyDiveVel = 0;
+  private bodyDiveTarget = 0;
   private bodyBob = 0;
+
+  // Smooth expression crossfade & action blend weights
+  private activeExprKey: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
+  private prevExprKey: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
+  private exprFade = 1;
+  private lastExprWasQuickBlink = false;
+  private happyWeight = 0;
+  private mouseWeight = 0;
+  private yawnHandWeight = 0;
+  private armReachCurrent = 72;
 
   private leftHand: HandState = {
     x: 155,
     y: 312,
+    vx: 0,
+    vy: 0,
     tx: 155,
     ty: 312,
     lastAt: -10000,
@@ -102,6 +127,8 @@ export class DaFeiYuRenderer {
   private rightHand: HandState = {
     x: 235,
     y: 312,
+    vx: 0,
+    vy: 0,
     tx: 235,
     ty: 312,
     lastAt: -10000,
@@ -126,6 +153,32 @@ export class DaFeiYuRenderer {
 
   private ripples: WaterRipple[] = [];
   private particles: FloatingParticle[] = [];
+
+  // Sleep & bubble-blowing state (待机睡着吐泡泡)
+  private sleepBreathPhase = 0;
+  private sleepBubbleSize = 0;
+  private nextSleepBubbleAt = 0;
+  private prevAsleep = false;
+
+  // Wake-up yawn state (醒来打哈欠)
+  private yawnStartAt = -10000;
+  private readonly yawnDurationMs = 2400;
+  private yawnAmount = 0;
+
+  // Sustained-typing desk-slam rage state (打字久了拍桌暴怒)
+  private typingStreakStartAt = -10000;
+  private lastStreakKeyAt = -10000;
+  private typingStreakCount = 0;
+  private rageMeter = 0;
+  private rageStartAt = -10000;
+  private readonly rageDurationMs = 3500;
+  private rageAborted = false;
+  private rageWeight = 0;
+  private rageVisualElapsed = 0;
+  private rageCooldownUntil = -10000;
+  private rageSlamIndex = 0;
+  private nextRageSteamAt = 0;
+  private rageShakeX = 0;
 
   constructor() {
     // Sprites are lazy-loaded on first render so default cat skins never decode 4 PNGs into RAM.
@@ -170,7 +223,141 @@ export class DaFeiYuRenderer {
       this.rightHand.heldVks.clear();
       this.tail.heldVks.clear();
       this.ripples.length = 0;
+      this.yawnStartAt = -10000;
+      this.yawnAmount = 0;
+      this.yawnHandWeight = 0;
+      this.rageAborted = true;
+      this.rageMeter = 0;
+      this.sleepBubbleSize = 0;
     }
+  }
+
+  private static smoothstep(a: number, b: number, x: number): number {
+    const t = Math.max(0, Math.min(1, (x - a) / Math.max(0.0001, b - a)));
+    return t * t * (3 - 2 * t);
+  }
+
+  /** Continuous C1-smooth 3-beat desk-slam trajectory (zero discontinuities between windup, slams, and huffing). */
+  private computeRageSlamPose(rageElapsed: number): {
+    fistLift: number;
+    deskPress: number;
+    huffBlend: number;
+    tailSlam: number;
+  } {
+    const s = DaFeiYuRenderer.smoothstep;
+    if (rageElapsed < 0) {
+      return { fistLift: 0, deskPress: 0, huffBlend: 0, tailSlam: 0 };
+    }
+    if (rageElapsed < 320) {
+      const lift = s(0, 320, rageElapsed);
+      return { fistLift: lift, deskPress: 0, huffBlend: 0, tailSlam: 0 };
+    }
+    if (rageElapsed < 2060) {
+      const rel = rageElapsed - 320;
+      const beatIdx = Math.min(2, Math.floor(rel / 580));
+      const u = (rel - beatIdx * 580) / 580;
+      if (u < 0.18) {
+        // Accelerating power strike onto the desk (impacts at 424ms, 1004ms, 1584ms)
+        const p = u / 0.18;
+        const fistLift = Math.pow(1 - p, 2.1);
+        return { fistLift, deskPress: p * 0.4, huffBlend: 0, tailSlam: 1 - fistLift };
+      }
+      if (u < 0.48) {
+        // Firm desk press & impact cushion
+        const holdU = (u - 0.18) / 0.30;
+        const deskPress = Math.sin(holdU * Math.PI);
+        return { fistLift: 0, deskPress, huffBlend: 0, tailSlam: 1 };
+      }
+      if (beatIdx < 2) {
+        // Smooth windup back up for the next slam
+        const lift = s(0.48, 1.0, u);
+        return { fistLift: lift, deskPress: 0, huffBlend: 0, tailSlam: 1 - lift };
+      }
+      // 3rd slam settles hands onto the desk while tail smoothly retracts into huffing phase
+      const retract = s(0.52, 1.0, u);
+      return {
+        fistLift: 0,
+        deskPress: (1 - retract) * 0.25,
+        huffBlend: s(0.60, 1.0, u),
+        tailSlam: 1 - retract,
+      };
+    }
+    return {
+      fistLift: 0,
+      deskPress: 0,
+      huffBlend: 1,
+      tailSlam: 0,
+    };
+  }
+
+  /** Returns whether DaFeiYu is running a foreground action (rage/yawn) or ambient sleep bubbles. */
+  public getAnimationTier(now: number): 'action' | 'ambient' | 'idle' {
+    if (
+      this.isRaging(now) ||
+      this.rageWeight > 0.02 ||
+      this.isYawning(now) ||
+      this.yawnAmount > 0.02 ||
+      this.exprFade < 0.99 ||
+      this.ripples.length > 0 ||
+      this.particles.some((p) => p.kind !== 'bubble' && p.kind !== 'z')
+    ) {
+      return 'action';
+    }
+    if (this.sleepBubbleSize > 0.03 || this.particles.length > 0) {
+      return 'ambient';
+    }
+    return 'idle';
+  }
+
+  public isRaging(now: number): boolean {
+    if (this.rageAborted) return false;
+    const elapsed = now - this.rageStartAt;
+    return elapsed >= 0 && elapsed < this.rageDurationMs;
+  }
+
+  public isYawning(now: number): boolean {
+    const elapsed = now - this.yawnStartAt;
+    return elapsed >= 0 && elapsed < this.yawnDurationMs;
+  }
+
+  /** Manually or automatically start the wake-up yawn animation. */
+  public triggerYawn(now: number = performance.now(), onYawnStart?: () => void): void {
+    if (this.isRaging(now)) return;
+    this.yawnStartAt = now;
+    onYawnStart?.();
+  }
+
+  /** Triggered when CatEngine wakes DaFeiYu from sleep: pops her sleep bubble and starts a cozy yawn! */
+  public onWakeFromSleep(now: number, layout: DaFeiYuLayout): void {
+    if (layout.privacyMode) return;
+    const hadBubble = this.sleepBubbleSize > 0.16;
+    this.sleepBubbleSize = 0;
+    this.prevAsleep = false;
+    if (hadBubble) {
+      const g = this.computeGeom(now, layout);
+      const mouthWorld = g.spritePointToWorld(0.535, 0.562);
+      this.spawnPopBubbles(mouthWorld.x, mouthWorld.y, 4);
+      layout.onBubblePop?.();
+    }
+    this.triggerYawn(now, layout.onYawnStart);
+  }
+
+  /** Manually or automatically start the 3-beat desk-slam rage animation (拍桌暴怒). */
+  public triggerRage(now: number = performance.now()): void {
+    this.yawnStartAt = -10000;
+    this.rageAborted = false;
+    this.rageStartAt = now;
+    this.rageVisualElapsed = 0;
+    this.rageSlamIndex = 0;
+    this.nextRageSteamAt = now + 2080;
+    this.rageMeter = 0;
+    this.typingStreakCount = 0;
+    this.typingStreakStartAt = -10000;
+    this.rageCooldownUntil = now + this.rageDurationMs + 16_000;
+  }
+
+  public getRageMeter(): number {
+    return this.rageMeter;
   }
 
   public onPrivacyTyping(): void {
@@ -227,6 +414,22 @@ export class DaFeiYuRenderer {
     this.lastKeyPtY = pt.y;
     this.keyTimes.push(now);
     this.bodyBob = Math.min(1.1, this.bodyBob + 0.72);
+
+    // Track sustained typing streak -> triggers desk-slam rage after prolonged continuous typing!
+    if (!this.isRaging(now) && now >= this.rageCooldownUntil) {
+      if (now - this.lastStreakKeyAt > 2600) {
+        this.typingStreakStartAt = now;
+        this.typingStreakCount = 0;
+      }
+      this.lastStreakKeyAt = now;
+      this.typingStreakCount += 1;
+      const streakSec = (now - this.typingStreakStartAt) / 1000;
+      const step = streakSec >= 8 ? 0.036 : streakSec >= 4 ? 0.024 : 0.015;
+      this.rageMeter = Math.min(1, this.rageMeter + step);
+      if (this.rageMeter >= 1 && streakSec >= 5.5 && this.typingStreakCount >= 28) {
+        this.triggerRage(now);
+      }
+    }
 
     const charX = layout.is108 ? 268 : 192;
     const normX = Math.max(-1, Math.min(1, (pt.x - layout.kbCenterX) / (layout.kbWidth * 0.46)));
@@ -309,12 +512,220 @@ export class DaFeiYuRenderer {
     }
   }
 
+  private spawnSleepBubble(x: number, y: number, alsoZ: boolean): void {
+    this.particles.push({
+      x: x + (Math.random() - 0.5) * 6,
+      y: y + (Math.random() - 0.5) * 4,
+      vx: 0.16 + (Math.random() - 0.5) * 0.28,
+      vy: -0.52 - Math.random() * 0.35,
+      life: 1,
+      maxLife: 1,
+      size: 4.5 + Math.random() * 4.5,
+      phase: Math.random() * Math.PI * 2,
+      kind: 'bubble',
+    });
+    if (alsoZ) {
+      this.particles.push({
+        x: x + 10 + Math.random() * 8,
+        y: y - 14,
+        vx: 0.25 + Math.random() * 0.22,
+        vy: -0.45 - Math.random() * 0.22,
+        life: 1,
+        maxLife: 1,
+        size: 11 + Math.random() * 5,
+        phase: Math.random() * Math.PI * 2,
+        kind: 'z',
+      });
+    }
+  }
+
+  private spawnPopBubbles(x: number, y: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+      const spd = 1.1 + Math.random() * 1.1;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 0.6,
+        life: 0.72,
+        maxLife: 0.72,
+        size: 3.2 + Math.random() * 2.5,
+        phase: Math.random() * Math.PI * 2,
+        kind: 'bubble',
+      });
+    }
+  }
+
+  private spawnRageBurst(x: number, y: number): void {
+    for (let i = 0; i < 4; i++) {
+      const kind = i === 0 ? 'anger' : i === 1 ? 'spark' : 'drop';
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 28,
+        y: y - 4 + (Math.random() - 0.5) * 10,
+        vx: (Math.random() - 0.5) * 2.8,
+        vy: -1.6 - Math.random() * 1.8,
+        life: 1,
+        maxLife: 1,
+        size: 13 + Math.random() * 4,
+        phase: Math.random() * Math.PI * 2,
+        kind,
+      });
+    }
+  }
+
+  private spawnSteamPuff(x: number, y: number, side: -1 | 1): void {
+    this.particles.push({
+      x,
+      y,
+      vx: side * (0.9 + Math.random() * 0.55),
+      vy: -0.55 - Math.random() * 0.4,
+      life: 1,
+      maxLife: 1,
+      size: 6 + Math.random() * 3.5,
+      phase: Math.random() * Math.PI * 2,
+      kind: 'steam',
+    });
+  }
+
   public update(dt: number, now: number, layout: DaFeiYuLayout): void {
     this.bodyBob *= Math.exp(-12 * dt);
 
     const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
+    const isPeeking = peekAmt > 0.08;
+
+    // Petting smoothly melts DaFeiYu out of desk-slam rage (zero abrupt 1-frame snap)!
+    if (isHappy && this.isRaging(now)) {
+      this.rageAborted = true;
+      this.rageMeter = 0;
+    }
+
+    const rawRaging = !layout.privacyMode && !isPeeking && this.isRaging(now);
+    if (rawRaging) {
+      this.rageVisualElapsed = now - this.rageStartAt;
+    } else if (this.rageWeight > 0.01) {
+      this.rageVisualElapsed += dt * 1000;
+    }
+
+    // Smooth rageWeight envelope: 180ms fade-in, 440ms natural end fade-out, or smooth damped melt when petted!
+    let targetRageWeight = 0;
+    if (rawRaging) {
+      const fadeIn = DaFeiYuRenderer.smoothstep(0, 180, this.rageVisualElapsed);
+      const fadeOut = 1 - DaFeiYuRenderer.smoothstep(this.rageDurationMs - 440, this.rageDurationMs, this.rageVisualElapsed);
+      targetRageWeight = fadeIn * fadeOut;
+    }
+    const rageLerpRate = rawRaging ? 18 : 10.5;
+    this.rageWeight += (targetRageWeight - this.rageWeight) * (1 - Math.exp(-rageLerpRate * dt));
+    if (this.rageWeight < 0.003 && !rawRaging) this.rageWeight = 0;
+
+    const rageW = this.rageWeight;
+    const isRaging = rageW > 0.12;
+    const ragePose = rageW > 0.005 ? this.computeRageSlamPose(this.rageVisualElapsed) : { fistLift: 0, deskPress: 0, huffBlend: 0, tailSlam: 0 };
+
+    // Smooth happy cheer weight so hands never snap at petEnergy == 0.25
+    this.happyWeight += ((isHappy ? 1 : 0) - this.happyWeight) * (1 - Math.exp(-12 * dt));
+    if (this.happyWeight < 0.003 && !isHappy) this.happyWeight = 0;
+
+    // Cool down typing rage meter once the user pauses typing for >2.6s
+    if (!rawRaging && now - this.lastStreakKeyAt > 2600 && this.rageMeter > 0) {
+      this.rageMeter = Math.max(0, this.rageMeter - dt * 0.22);
+    }
+
+    // Sleep & bubble-blowing state update (待机睡着吐泡泡)
+    const rawSleep =
+      !layout.privacyMode && !isPeeking
+        ? Math.max(0, Math.min(1, layout.sleepAmount ?? (layout.asleep ? 1 : 0)))
+        : 0;
+    const sleepP = rawSleep * (1 - rageW) * (1 - this.happyWeight);
+    const isSleeping = sleepP > 0.30;
+    if (rawSleep > 0.35 && !rawRaging && !isHappy) {
+      this.prevAsleep = true;
+      this.sleepBreathPhase = (this.sleepBreathPhase + dt * 1.55) % (Math.PI * 2);
+      const breathWave = (Math.sin(this.sleepBreathPhase) + 1) * 0.5;
+      const targetBubble =
+        sleepP > 0.50 ? (0.30 + 0.70 * breathWave) * DaFeiYuRenderer.smoothstep(0.45, 0.90, sleepP) : 0;
+      this.sleepBubbleSize += (targetBubble - this.sleepBubbleSize) * (1 - Math.exp(-5.5 * dt));
+
+      if (sleepP > 0.62 && now >= this.nextSleepBubbleAt) {
+        const gBub = this.computeGeom(now, layout);
+        const mouthWorld = gBub.spritePointToWorld(0.535, 0.562);
+        this.spawnSleepBubble(mouthWorld.x, mouthWorld.y, Math.random() < 0.45);
+        this.nextSleepBubbleAt = now + 1250 + Math.random() * 850;
+      }
+    } else {
+      if (this.prevAsleep && !layout.privacyMode && !isPeeking && !rawRaging) {
+        this.onWakeFromSleep(now, layout);
+      }
+      this.prevAsleep = false;
+      this.sleepBubbleSize *= Math.exp(-9 * dt);
+      if (this.sleepBubbleSize < 0.008) this.sleepBubbleSize = 0;
+    }
+
+    // Wake-up yawn envelope (醒来打哈欠: smooth inhale -> gentle stretch hold -> soft exhale close)
+    const yawnElapsed = now - this.yawnStartAt;
+    let targetYawn = 0;
+    if (
+      !layout.privacyMode &&
+      !isPeeking &&
+      !rawRaging &&
+      yawnElapsed >= 0 &&
+      yawnElapsed < this.yawnDurationMs
+    ) {
+      const u = yawnElapsed / this.yawnDurationMs;
+      const s = DaFeiYuRenderer.smoothstep;
+      targetYawn =
+        u < 0.28
+          ? s(0, 0.28, u)
+          : u < 0.70
+            ? 1 - 0.05 * Math.sin(((u - 0.28) / 0.42) * Math.PI * 2)
+            : 1 - s(0.70, 1.0, u);
+    }
+    const yawnLerp = targetYawn > this.yawnAmount ? 16 : 11;
+    this.yawnAmount += (targetYawn * (1 - rageW) - this.yawnAmount) * (1 - Math.exp(-yawnLerp * dt));
+    if (this.yawnAmount < 0.004 && targetYawn === 0) this.yawnAmount = 0;
+    const isYawning = this.yawnAmount > 0.05;
+
+    // Desk-slam rage 3-beat impact events + steam puffs (拍桌暴怒, aligned to continuous strike bottoms)
+    if (rawRaging) {
+      const slamBeats = [424, 1004, 1584];
+      while (
+        this.rageSlamIndex < slamBeats.length &&
+        this.rageVisualElapsed >= slamBeats[this.rageSlamIndex]
+      ) {
+        this.rageSlamIndex += 1;
+        this.bodyBob = 1.18;
+        this.leftHand.squash = 1.12;
+        this.rightHand.squash = 1.12;
+        this.tail.squash = 1.12;
+        layout.onDeskSlam?.(1.0);
+
+        const lx = layout.kbCenterX - (layout.is108 ? 64 : 48);
+        const rx = layout.kbCenterX + (layout.is108 ? 58 : 44);
+        const ty = layout.kbCenterY - 2;
+        const tailX = layout.kbCenterX + layout.kbWidth * 0.36;
+        this.ripples.push({ x: lx, y: ty, r: 8, life: 1, color: '#ff6b6b' });
+        this.ripples.push({ x: rx, y: ty, r: 8, life: 1, color: '#ff6b6b' });
+        this.ripples.push({ x: tailX, y: ty, r: 6, life: 0.95, color: '#67d8ff' });
+        this.spawnRageBurst((lx + rx) * 0.5, ty - 6);
+      }
+
+      if (this.rageVisualElapsed >= 2060 && now >= this.nextRageSteamAt) {
+        const gSteam = this.computeGeom(now, layout);
+        const cheekL = gSteam.spritePointToWorld(0.32, 0.54);
+        const cheekR = gSteam.spritePointToWorld(0.68, 0.54);
+        this.spawnSteamPuff(cheekL.x, cheekL.y, -1);
+        this.spawnSteamPuff(cheekR.x, cheekR.y, 1);
+        this.nextRageSteamAt = now + 320;
+      }
+    }
+    const shakeAmp = (1 - ragePose.huffBlend * 0.62) * 3.0 * rageW;
+    const targetShake = shakeAmp > 0.02 ? Math.sin(now * 0.082) * shakeAmp : 0;
+    this.rageShakeX += (targetShake - this.rageShakeX) * (1 - Math.exp(-24 * dt));
+
     const isTyping =
       !layout.privacyMode &&
+      rageW < 0.35 &&
       (now - this.lastKeyAt < 550 ||
         this.tail.heldVks.size > 0 ||
         this.leftHand.heldVks.size > 0 ||
@@ -322,7 +733,16 @@ export class DaFeiYuRenderer {
     const mouseMode =
       !layout.privacyMode &&
       !isHappy &&
+      rageW < 0.35 &&
+      sleepP < 0.35 &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
+    this.mouseWeight += ((mouseMode ? 1 : 0) - this.mouseWeight) * (1 - Math.exp(-12 * dt));
+    if (this.mouseWeight < 0.003 && !mouseMode) this.mouseWeight = 0;
+
+    const handBusy = mouseMode || isTyping || isHappy || rageW > 0.15;
+    const targetYawnHand = handBusy ? 0 : this.yawnAmount;
+    this.yawnHandWeight += (targetYawnHand - this.yawnHandWeight) * (1 - Math.exp(-14 * dt));
+    if (this.yawnHandWeight < 0.003 && targetYawnHand === 0) this.yawnHandWeight = 0;
 
     // 1) Calm 2.8s typing-speed window + hysteresis-locked blush mood (min 2.2s dwell, zero flicker!)
     while (this.keyTimes.length && now - this.keyTimes[0] > 2800) {
@@ -361,11 +781,14 @@ export class DaFeiYuRenderer {
 
     const targetBlush = Math.max(
       this.typingHeat * 0.92,
-      isHappy ? 0.45 : 0,
+      this.happyWeight * 0.48,
       layout.privacyMode ? 0.46 : 0,
+      rageW * 1.0,
+      this.rageMeter * 0.55,
+      this.yawnAmount * 0.35,
       this.moodTier === 1 ? 0.55 : this.moodTier === 2 ? 0.85 : 0,
     );
-    this.blushLevel += (targetBlush - this.blushLevel) * (1 - Math.exp(-3.2 * dt));
+    this.blushLevel += (targetBlush - this.blushLevel) * (1 - Math.exp(-3.6 * dt));
 
     // Natural calm blinking every 4.5 - 7.2s
     if (now >= this.nextBlinkAt) {
@@ -373,40 +796,80 @@ export class DaFeiYuRenderer {
       this.nextBlinkAt = now + 4500 + Math.random() * 2700;
     }
 
+    // Smooth sprite expression crossfade state
+    const isQuickBlink = now < this.blinkUntil;
+    let nextExpr: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
+    if (layout.privacyMode) nextExpr = 'blink';
+    else if (rageW > 0.35) nextExpr = 'idle';
+    else if (sleepP > 0.38 || this.yawnAmount > 0.14) nextExpr = 'blink';
+    else if (isHappy || this.moodTier === 2) nextExpr = 'happy';
+    else if (this.moodTier === 1) nextExpr = 'shy';
+    else if (isQuickBlink) nextExpr = 'blink';
+
+    if (nextExpr !== this.activeExprKey) {
+      const quickBlinkEdge =
+        (isQuickBlink && this.activeExprKey === 'idle' && sleepP < 0.2 && this.yawnAmount < 0.1) ||
+        (this.lastExprWasQuickBlink && nextExpr === 'idle');
+      this.prevExprKey = this.activeExprKey;
+      this.activeExprKey = nextExpr;
+      this.lastExprWasQuickBlink = isQuickBlink && sleepP < 0.2 && this.yawnAmount < 0.1;
+      this.exprFade = quickBlinkEdge ? 1 : 0.08;
+    }
+    if (this.exprFade < 1) {
+      this.exprFade = Math.min(1, this.exprFade + dt * 7.5);
+    }
+
     const charX = layout.is108 ? 268 : 192;
     if (isHappy && Math.random() < 0.06) {
       this.spawnParticles(charX + this.bodyShiftX, 120, 1, false);
-    } else if (!layout.privacyMode && this.moodTier === 2 && Math.random() < 0.025) {
+    } else if (
+      !layout.privacyMode &&
+      rageW < 0.1 &&
+      !isSleeping &&
+      this.moodTier === 2 &&
+      Math.random() < 0.025
+    ) {
       this.spawnParticles(charX + this.bodyShiftX, 124, 1, false);
     }
 
-    const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
-    const isPeeking = peekAmt > 0.08;
-
-    // 2) Body spring physics
+    // 2) Continuous blended body spring physics (zero step-jumps across sleep/yawn/rage/mouse/typing!)
     if (isPeeking) {
-      // Keep head cleanly anchored on the peek pivot (no off-center mouse-lean shift or typing dive)
       this.bodyShiftTarget = 0;
       this.bodyTiltTarget = Math.sin(now * 0.0026) * 0.025;
-      this.bodyDiveY *= Math.exp(-10 * dt);
+      this.bodyDiveTarget = 0;
     } else if (layout.privacyMode) {
       this.bodyShiftTarget = 0;
       const shySway =
         Math.sin(now * 0.0042) * 0.032 +
         (now - layout.privacyTypingAt < 240 ? Math.sin(now * 0.04) * 0.024 : 0);
       this.bodyTiltTarget = shySway;
-      this.bodyDiveY *= Math.exp(-9 * dt);
-    } else if (mouseMode) {
-      const baseShift = layout.is108 ? -125 : -38;
-      this.bodyShiftTarget = baseShift + (layout.mouseNX - 0.5) * 12;
-      this.bodyTiltTarget = -0.10;
-      this.bodyDiveY += (8 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
-    } else if (!isTyping) {
-      this.bodyShiftTarget = 0;
-      this.bodyTiltTarget = 0;
-      this.bodyDiveY *= Math.exp(-9 * dt);
+      this.bodyDiveTarget = 0;
     } else {
-      this.bodyDiveY *= Math.exp(-9 * dt);
+      const baseMouseShift = (layout.is108 ? -125 : -38) + (layout.mouseNX - 0.5) * 12;
+      if (!isTyping || rageW > 0.2 || sleepP > 0.25) {
+        this.bodyShiftTarget = baseMouseShift * this.mouseWeight * (1 - rageW) * (1 - sleepP);
+      }
+
+      const sleepTilt = 0.068 + Math.sin(this.sleepBreathPhase * 0.5) * 0.022;
+      const sleepDive = 7.5 + Math.sin(this.sleepBreathPhase) * 1.8;
+      const yawnTilt = -0.052 * this.yawnAmount * (1 - this.mouseWeight);
+      const yawnDive = -6.5 * this.yawnAmount * (1 - this.mouseWeight);
+      const rageHuff = Math.sin(now * 0.024) * 2.8 * ragePose.huffBlend;
+      const rageDive =
+        -6.5 * ragePose.fistLift +
+        8.2 * (1 - ragePose.fistLift) * (1 - ragePose.huffBlend) +
+        (3.2 + rageHuff) * ragePose.huffBlend;
+      const rageTilt =
+        Math.sin(now * 0.038) * 0.065 * (1 - ragePose.huffBlend * 0.55);
+
+      const awakeIdleOrMouseTilt = isTyping ? this.bodyTiltTarget : -0.10 * this.mouseWeight;
+      const awakeDive = 8.0 * this.mouseWeight + yawnDive;
+
+      const blendedCalmTilt = awakeIdleOrMouseTilt * (1 - sleepP) + sleepTilt * sleepP + yawnTilt * (1 - sleepP);
+      const blendedCalmDive = awakeDive * (1 - sleepP) + sleepDive * sleepP;
+
+      this.bodyTiltTarget = blendedCalmTilt * (1 - rageW) + rageTilt * rageW;
+      this.bodyDiveTarget = blendedCalmDive * (1 - rageW) + rageDive * rageW;
     }
 
     const shiftAcc = (this.bodyShiftTarget - this.bodyShiftX) * 160 - this.bodyShiftVel * 18;
@@ -417,26 +880,41 @@ export class DaFeiYuRenderer {
     this.bodyTiltVel += tiltAcc * dt;
     this.bodyTilt += this.bodyTiltVel * dt;
 
+    const diveAcc = (this.bodyDiveTarget - this.bodyDiveY) * 145 - this.bodyDiveVel * 17.5;
+    this.bodyDiveVel += diveAcc * dt;
+    this.bodyDiveY += this.bodyDiveVel * dt;
+
     // 2a) Follow the pointer between glances at keys and tail slap targets.
     const lastClickTs = Math.max(this.lastMouseClickAt, layout.mouseClickAt || -10000);
     const activeMouseClick =
       !layout.privacyMode &&
       !isHappy &&
       !isPeeking &&
+      !isSleeping &&
+      !isRaging &&
       (layout.mouseLeft || layout.mouseRight || now - lastClickTs < 950);
     const activeKeyGaze =
       !layout.privacyMode &&
       !isHappy &&
       !isPeeking &&
+      !isSleeping &&
+      !isRaging &&
       (now - this.lastKeyGazeAt < 950 ||
         this.leftHand.heldVks.size > 0 ||
         this.rightHand.heldVks.size > 0 ||
         this.tail.heldVks.size > 0);
 
-    let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
+    let gazeTarget =
+      !layout.privacyMode && !isHappy && !isSleeping && !isRaging ? layout.cursor : null;
     if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
       gazeTarget = { x: this.lastKeyPtX, y: this.lastKeyPtY };
-    } else if (!gazeTarget && !isPeeking && (activeMouseClick || mouseMode)) {
+    } else if (
+      !gazeTarget &&
+      !isPeeking &&
+      !isSleeping &&
+      !isRaging &&
+      (activeMouseClick || mouseMode)
+    ) {
       gazeTarget = { x: layout.mouseBtnX, y: layout.mouseBtnY };
     }
 
@@ -455,43 +933,53 @@ export class DaFeiYuRenderer {
       gazeTy = Math.max(-4.3, Math.min(4.3, localDy / 29));
     }
 
-    const gazeRate = gazeTarget ? 24 : 8.5;
+    const gazeRate = gazeTarget ? 22 : 9.0;
     const gazeLerp = 1 - Math.exp(-gazeRate * dt);
     this.eyeGazeX += (gazeTx - this.eyeGazeX) * gazeLerp;
     this.eyeGazeY += (gazeTy - this.eyeGazeY) * gazeLerp;
 
-    // 2b) Whale tail physics (relative to waist anchor so rapid body shifts NEVER detach the tail!)
+    // 2b) Whale tail physics (smoothly blended wag speed & continuous rage tail-slam arc!)
     const gTail = this.computeGeom(now, layout);
     const tailRoot = gTail.spritePointToWorld(0.56, 0.785);
-    const wagSpeed = isHappy
-      ? 0.015
-      : this.typingHeat > 0.45
-        ? 0.014
-        : isTyping
-          ? 0.0082
-          : 0.0042;
+    const calmWagSpeed =
+      (isHappy ? 0.015 : this.typingHeat > 0.45 ? 0.014 : isTyping ? 0.0082 : 0.0042) * (1 - sleepP) +
+      0.0020 * sleepP;
+    const wagSpeed = calmWagSpeed * (1 - rageW) + 0.021 * rageW;
     const wagRate = wagSpeed * 1000;
     this.tail.wagPhaseX = (this.tail.wagPhaseX + dt * wagRate) % (Math.PI * 2);
     this.tail.wagPhaseY = (this.tail.wagPhaseY + dt * wagRate * 1.15) % (Math.PI * 2);
-    const idleWag = Math.sin(this.tail.wagPhaseX) * (isHappy ? 0.34 : 0.16 + this.typingHeat * 0.16);
+    const calmWagAmp =
+      (isHappy ? 0.34 : 0.16 + this.typingHeat * 0.16) * (1 - sleepP) + 0.08 * sleepP;
+    const idleWag = Math.sin(this.tail.wagPhaseX) * (calmWagAmp * (1 - rageW) + 0.36 * rageW);
     const maxIdleOffX = Math.max(54, Math.min(86, layout.logicalW - 26 - tailRoot.x));
-    const idleOffX = maxIdleOffX + Math.sin(this.tail.wagPhaseX) * 9;
-    const idleOffY = -36 + Math.cos(this.tail.wagPhaseY) * 7;
+    const idleOffX = maxIdleOffX + Math.sin(this.tail.wagPhaseX) * (9 - 5 * sleepP);
+    const idleOffY =
+      -36 +
+      Math.cos(this.tail.wagPhaseY) * (7 - 3.5 * sleepP) -
+      this.yawnAmount * 14 +
+      sleepP * 10;
 
+    let normalTailPhase = 0;
     const tailAge = Math.max(0, now - this.tail.slapAt);
     const holdingSlap =
       !layout.privacyMode &&
+      sleepP < 0.5 &&
       (this.tail.heldVks.size > 0 || (this.tail.slapAt > 0 && tailAge < 260));
-    let targetPhase = 0;
     if (holdingSlap) {
-      targetPhase = Math.min(1, tailAge / 65);
-    } else if (!layout.privacyMode && this.tail.slapAt > 0) {
+      normalTailPhase = Math.min(1, tailAge / 65);
+    } else if (!layout.privacyMode && sleepP < 0.5 && this.tail.slapAt > 0) {
       const holdEnd = Math.max(this.tail.slapAt + 260, this.tail.releaseAt);
       const retElapsed = Math.max(0, now - holdEnd);
-      targetPhase = Math.max(0, 1 - retElapsed / 220);
+      normalTailPhase = Math.max(0, 1 - retElapsed / 220);
     }
-    this.tail.phase += (targetPhase - this.tail.phase) * (1 - Math.exp(-34 * dt));
-    if (this.tail.phase < 0.002 && targetPhase === 0) this.tail.phase = 0;
+
+    if (rageW > 0.05 && ragePose.tailSlam > 0.01) {
+      this.tail.slapTargetX = layout.kbCenterX + layout.kbWidth * 0.36;
+      this.tail.slapTargetY = layout.kbCenterY - 2;
+    }
+    const targetPhase = normalTailPhase * (1 - rageW) + ragePose.tailSlam * rageW;
+    this.tail.phase += (targetPhase - this.tail.phase) * (1 - Math.exp(-30 * dt));
+    if (this.tail.phase < 0.002 && targetPhase < 0.002) this.tail.phase = 0;
 
     const slapOffX = this.tail.slapTargetX - tailRoot.x;
     const slapOffY = this.tail.slapTargetY - tailRoot.y;
@@ -506,15 +994,39 @@ export class DaFeiYuRenderer {
     // 3) Ripples & particles
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const rp = this.ripples[i];
-      rp.r += 58 * dt;
+      rp.r += 64 * dt;
       rp.life -= 2.2 * dt;
       if (rp.life <= 0) this.ripples.splice(i, 1);
     }
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
-      p.x += p.vx;
-      p.y += p.vy;
-      p.life -= 0.022 * (dt * 60);
+      const step60 = dt * 60;
+      if (p.kind === 'bubble') {
+        const ph = (p.phase ?? 0) + dt * 3.4;
+        p.phase = ph;
+        p.x += (p.vx + Math.sin(ph) * 0.42) * step60;
+        p.y += p.vy * step60;
+        p.life -= 0.01 * step60;
+      } else if (p.kind === 'z') {
+        const ph = (p.phase ?? 0) + dt * 2.4;
+        p.phase = ph;
+        p.x += (p.vx + Math.sin(ph) * 0.35) * step60;
+        p.y += p.vy * step60;
+        p.life -= 0.009 * step60;
+      } else if (p.kind === 'steam') {
+        p.x += p.vx * step60;
+        p.y += p.vy * step60;
+        p.vx *= Math.exp(-2.2 * dt);
+        p.size = (p.size ?? 7) + 6.5 * dt;
+        p.life -= 0.02 * step60;
+      } else {
+        p.x += p.vx * step60;
+        p.y += p.vy * step60;
+        if (p.kind === 'anger' || p.kind === 'spark') {
+          p.vy += 0.055 * step60;
+        }
+        p.life -= 0.022 * step60;
+      }
       if (p.life <= 0) this.particles.splice(i, 1);
     }
   }
@@ -523,7 +1035,7 @@ export class DaFeiYuRenderer {
     const charX = layout.is108 ? 268 : 192;
     const baseCharY = layout.is108 ? 366 : 364;
     const breath = Math.sin(now * 0.0034) * 2.2 + this.bodyBob * 3.8 + this.bodyDiveY;
-    const charCenterX = charX + this.bodyShiftX;
+    const charCenterX = charX + this.bodyShiftX + this.rageShakeX;
     const charBaseY = baseCharY + breath;
     const drawW = layout.is108 ? 268 : 262;
     const drawH = drawW * (278 / 224);
@@ -776,6 +1288,216 @@ export class DaFeiYuRenderer {
     ctx.restore();
   }
 
+  /** Draws yawn mouth + sleepy corner tears in native 224x278 sprite space. */
+  private renderYawnOverlay(ctx: CanvasRenderingContext2D, openAmt: number): void {
+    const a = Math.max(0, Math.min(1, openAmt));
+    if (a <= 0.04) return;
+    ctx.save();
+    // Softly blend over the closed tiny smile line at (110, 155)
+    ctx.fillStyle = `rgba(252, 236, 231, ${Math.min(0.95, a * 1.25).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(110, 154.8, 10.5, 5.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rounded cozy yawning mouth + warm pink tongue
+    const rx = 2.8 + a * 5.8;
+    const ry = 1.6 + a * 8.2;
+    const my = 155.2 + a * 1.2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(110, my, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#9e3e58';
+    ctx.fill();
+    ctx.clip();
+
+    // Soft pink tongue at bottom of yawn mouth
+    ctx.fillStyle = '#f79eb2';
+    ctx.beginPath();
+    ctx.ellipse(110, my + ry * 0.58, rx * 0.92, ry * 0.72, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(92, 42, 58, 0.85)';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.ellipse(110, my, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Tiny glistening sleepy teardrops at outer corners of both closed eyes
+    if (a > 0.42) {
+      const ta = Math.min(1, (a - 0.42) / 0.35);
+      ctx.save();
+      ctx.globalAlpha = ta * 0.92;
+      for (const [tx, ty, rot] of [
+        [70.5, 144.2, -0.35],
+        [147.5, 144.2, 0.35],
+      ] as const) {
+        ctx.fillStyle = 'rgba(156, 224, 255, 0.92)';
+        ctx.strokeStyle = 'rgba(54, 118, 178, 0.55)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.ellipse(tx, ty, 3.2, 2.3, rot, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(tx - 0.8, ty - 0.6, 0.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  /** Draws inflating/wobbling anime sleep snot/mouth bubble in native 224x278 sprite space. */
+  private renderSleepBubbleOverlay(ctx: CanvasRenderingContext2D, bubbleAmt: number, now: number): void {
+    if (bubbleAmt <= 0.03) return;
+    const r = 3.5 + bubbleAmt * 14.5;
+    const wobbleX = Math.sin(now * 0.0028) * 1.4 * bubbleAmt;
+    const wobbleY = Math.cos(now * 0.0034) * 1.1 * bubbleAmt;
+    const cx = 116 + r * 0.68 + wobbleX;
+    const cy = 152 - r * 0.32 + wobbleY;
+
+    ctx.save();
+    const grad = ctx.createRadialGradient(cx - r * 0.28, cy - r * 0.28, r * 0.1, cx, cy, r);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.52)');
+    grad.addColorStop(0.55, 'rgba(168, 232, 255, 0.28)');
+    grad.addColorStop(0.88, 'rgba(116, 204, 255, 0.45)');
+    grad.addColorStop(1, 'rgba(195, 242, 255, 0.72)');
+
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = 'rgba(128, 214, 255, 0.85)';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Glossy crescent specular highlight
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.beginPath();
+    ctx.ellipse(cx - r * 0.34, cy - r * 0.34, r * 0.26, r * 0.14, -0.65, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.beginPath();
+    ctx.arc(cx + r * 0.32, cy + r * 0.32, Math.max(0.9, r * 0.09), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /** Draws fierce V-eyebrows, pulsing red cross-vein (💢), and smooth shouting->pouting mouth in 224x278 sprite space. */
+  private renderRageFaceOverlay(
+    ctx: CanvasRenderingContext2D,
+    weight: number,
+    huffBlend: number,
+    now: number,
+  ): void {
+    const a = Math.max(0, Math.min(1, weight));
+    if (a <= 0.02) return;
+
+    ctx.save();
+    ctx.globalAlpha *= a;
+
+    // 1) Sharp V-shaped angry eyebrows above eyes (smoothly lowering with weight)
+    const browDrop = 2.5 * a;
+    ctx.strokeStyle = '#1b2448';
+    ctx.lineWidth = 3.1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(71, 120 + browDrop);
+    ctx.quadraticCurveTo(84, 124 + browDrop, 97, 129.2 + browDrop);
+    ctx.moveTo(148, 120 + browDrop);
+    ctx.quadraticCurveTo(135, 124 + browDrop, 122, 129.2 + browDrop);
+    ctx.stroke();
+
+    // 2) Angry mouth: smooth crossfade between shouting open mouth and grumpy "∧" pout
+    ctx.fillStyle = 'rgba(252, 234, 229, 0.95)';
+    ctx.beginPath();
+    ctx.ellipse(110, 155, 11.5, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const shoutAlpha = Math.max(0, 1 - huffBlend);
+    if (shoutAlpha > 0.03) {
+      const shoutPulse = (0.85 + Math.abs(Math.sin(now * 0.024)) * 0.20) * shoutAlpha;
+      const rx = 1.8 + 5.8 * shoutPulse;
+      const ry = 1.2 + 5.2 * shoutPulse;
+      ctx.save();
+      ctx.globalAlpha *= Math.min(1, shoutAlpha * 1.25);
+      ctx.beginPath();
+      ctx.moveTo(110 - rx, 156.5);
+      ctx.quadraticCurveTo(110, 156.5 - ry * 2.0, 110 + rx, 156.5);
+      ctx.quadraticCurveTo(110, 156.5 + ry * 0.9, 110 - rx, 156.5);
+      ctx.closePath();
+      ctx.fillStyle = '#992c46';
+      ctx.fill();
+      ctx.clip();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(110 - rx, 156.5 - ry * 1.15, rx * 2, 2.5);
+      ctx.fillStyle = '#f58ca1';
+      ctx.beginPath();
+      ctx.ellipse(110, 156.5 + ry * 0.45, rx * 0.82, ry * 0.58, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.globalAlpha *= Math.min(1, shoutAlpha * 1.25);
+      ctx.strokeStyle = '#5c2233';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(110 - rx, 156.5);
+      ctx.quadraticCurveTo(110, 156.5 - ry * 2.0, 110 + rx, 156.5);
+      ctx.quadraticCurveTo(110, 156.5 + ry * 0.9, 110 - rx, 156.5);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (huffBlend > 0.03) {
+      ctx.save();
+      ctx.globalAlpha *= huffBlend;
+      ctx.strokeStyle = '#6e2c3e';
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(103.5, 157.2);
+      ctx.quadraticCurveTo(110, 151.8, 116.5, 157.2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3) Pulsing anime crimson cross-vein (💢) on upper-right hair/temple
+    const pulse = (0.7 + 0.3 * a) * (1 + Math.sin(now * 0.026) * 0.14);
+    ctx.save();
+    ctx.translate(151, 108);
+    ctx.scale(pulse, pulse);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const drawVeinPaths = () => {
+      ctx.beginPath();
+      ctx.moveTo(-2.2, -8.5);
+      ctx.quadraticCurveTo(-2.2, -2.2, -8.5, -2.2);
+      ctx.moveTo(2.2, -8.5);
+      ctx.quadraticCurveTo(2.2, -2.2, 8.5, -2.2);
+      ctx.moveTo(-2.2, 8.5);
+      ctx.quadraticCurveTo(-2.2, 2.2, -8.5, 2.2);
+      ctx.moveTo(2.2, 8.5);
+      ctx.quadraticCurveTo(2.2, 2.2, 8.5, 2.2);
+      ctx.stroke();
+    };
+    drawVeinPaths();
+    ctx.strokeStyle = '#ff3b4e';
+    ctx.lineWidth = 2.3;
+    drawVeinPaths();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
   /** Layer 1 (drawn BEFORE keyboard & mouse): waist-anchored whale tail + BigFish sprite + Live2D eyes + soft blush. */
   public renderBody(
     ctx: CanvasRenderingContext2D,
@@ -784,13 +1506,13 @@ export class DaFeiYuRenderer {
     peekAmount = 0,
   ): void {
     const g = this.computeGeom(now, layout);
-    const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
-    const isBlinking = now < this.blinkUntil;
     const peekP = Math.max(0, Math.min(1, peekAmount));
+    const isPeeking = peekP > 0.08;
+    const rageW = !layout.privacyMode && !isPeeking ? this.rageWeight : 0;
+    const ragePose =
+      rageW > 0.02 ? this.computeRageSlamPose(this.rageVisualElapsed) : { fistLift: 0, deskPress: 0, huffBlend: 0, tailSlam: 0 };
+    const isYawning = !layout.privacyMode && !isPeeking && this.yawnAmount > 0.04;
 
-    // Draw whale tail behind body sprite & keyboard so its root emerges naturally from her waist
-    // and NEVER floats on top of the keyboard or detaches when shifting left for mouseMode (Fixes #11).
-    // Fade and hide smoothly while peeking from the screen edge so only her whale-hooded head shows.
     if (peekP <= 0.35) {
       const tailRoot = g.spritePointToWorld(0.56, 0.785);
       const tipX = tailRoot.x + this.tail.relX;
@@ -813,14 +1535,10 @@ export class DaFeiYuRenderer {
       ctx.restore();
     }
 
-    let exprKey: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
-    if (layout.privacyMode) exprKey = 'blink';
-    else if (isHappy || this.moodTier === 2) exprKey = 'happy';
-    else if (this.moodTier === 1) exprKey = 'shy';
-    else if (isBlinking) exprKey = 'blink';
-
     const sprites = this.ensureSprites();
+    const exprKey = this.activeExprKey;
     const img = sprites[exprKey] || sprites.idle;
+    const prevImg = sprites[this.prevExprKey] || img;
     if (img && img.complete && img.naturalWidth > 0) {
       ctx.save();
       if (peekP < 0.05) {
@@ -830,12 +1548,30 @@ export class DaFeiYuRenderer {
       }
       ctx.translate(g.charCenterX, g.pivotY);
       ctx.rotate(this.bodyTilt);
-      ctx.scale(1 + this.bodyBob * 0.022, 1 - this.bodyBob * 0.018);
-      ctx.drawImage(img, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
+      const yawnStretchY = 1 + this.yawnAmount * 0.026;
+      const yawnStretchX = 1 - this.yawnAmount * 0.015;
+      ctx.scale(
+        (1 + this.bodyBob * 0.022) * yawnStretchX,
+        (1 - this.bodyBob * 0.018) * yawnStretchY,
+      );
 
-      // Live2D eye gaze toward mouse/keyboard when eyes are open
-      if (exprKey === 'idle') {
+      if (this.exprFade < 0.995 && prevImg && prevImg !== img && prevImg.complete && prevImg.naturalWidth > 0) {
+        ctx.drawImage(prevImg, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
         ctx.save();
+        ctx.globalAlpha *= this.exprFade;
+        ctx.drawImage(img, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
+        ctx.restore();
+      } else {
+        ctx.drawImage(img, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
+      }
+
+      // Live2D eye gaze toward mouse/keyboard when eyes are open (smoothly faded during crossfade/rage)
+      const idleEyeAlpha =
+        (exprKey === 'idle' ? this.exprFade : this.prevExprKey === 'idle' ? 1 - this.exprFade : 0) *
+        Math.max(0, 1 - rageW * 1.4);
+      if (idleEyeAlpha > 0.03) {
+        ctx.save();
+        ctx.globalAlpha *= idleEyeAlpha;
         ctx.translate(-g.drawW * 0.5, -g.drawH + g.pivotOff);
         ctx.scale(g.drawW / 224, g.drawH / 278);
         this.renderLiveEyes(ctx, this.eyeGazeX, this.eyeGazeY, sprites.idle);
@@ -852,8 +1588,11 @@ export class DaFeiYuRenderer {
           const rX = 11.5 + this.blushLevel * 4.5;
           const rY = 6.2 + this.blushLevel * 2.2;
           const grad = ctx.createRadialGradient(ch.x, ch.y, 1, ch.x, ch.y, rX);
-          grad.addColorStop(0, `rgba(255, 110, 148, ${(this.blushLevel * 0.46).toFixed(3)})`);
-          grad.addColorStop(0.55, `rgba(255, 138, 170, ${(this.blushLevel * 0.22).toFixed(3)})`);
+          const gChannel = Math.round(110 - 34 * rageW);
+          const bChannel = Math.round(148 - 40 * rageW);
+          const centerAlpha = this.blushLevel * (0.46 + 0.16 * rageW);
+          grad.addColorStop(0, `rgba(255, ${gChannel}, ${bChannel}, ${centerAlpha.toFixed(3)})`);
+          grad.addColorStop(0.55, `rgba(255, 138, 170, ${(this.blushLevel * 0.24).toFixed(3)})`);
           grad.addColorStop(1, 'rgba(255, 140, 170, 0)');
           ctx.fillStyle = grad;
           ctx.beginPath();
@@ -874,6 +1613,23 @@ export class DaFeiYuRenderer {
           }
         }
       }
+
+      // Native 224x278 sprite-space overlays with continuous alpha blending!
+      if (isYawning || this.sleepBubbleSize > 0.02 || rageW > 0.02) {
+        ctx.save();
+        ctx.translate(-g.drawW * 0.5, -g.drawH + g.pivotOff);
+        ctx.scale(g.drawW / 224, g.drawH / 278);
+        if (isYawning && rageW < 0.98) {
+          this.renderYawnOverlay(ctx, this.yawnAmount * (1 - rageW));
+        }
+        if (this.sleepBubbleSize > 0.02 && rageW < 0.98) {
+          this.renderSleepBubbleOverlay(ctx, this.sleepBubbleSize * (1 - rageW), now);
+        }
+        if (rageW > 0.02) {
+          this.renderRageFaceOverlay(ctx, rageW, ragePose.huffBlend, now);
+        }
+        ctx.restore();
+      }
       ctx.restore();
     }
   }
@@ -890,26 +1646,34 @@ export class DaFeiYuRenderer {
     const shR = g.spritePointToWorld(0.61, 0.653);
     const tailRoot = g.spritePointToWorld(0.56, 0.785);
 
-    const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const rageW = !layout.privacyMode ? this.rageWeight : 0;
+    const happyW = !layout.privacyMode ? this.happyWeight : 0;
+    const sleepP =
+      !layout.privacyMode
+        ? Math.max(0, Math.min(1, layout.sleepAmount ?? (layout.asleep ? 1 : 0))) *
+          (1 - rageW) *
+          (1 - happyW)
+        : 0;
     const mouseMode =
       !layout.privacyMode &&
-      !isHappy &&
+      happyW < 0.5 &&
+      rageW < 0.35 &&
+      sleepP < 0.35 &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
 
-    // 1) Water slap ripples on keyboard
+    // 1) Water slap & desk-slam shockwave ripples on keyboard
     for (const rp of this.ripples) {
       ctx.save();
-      ctx.globalAlpha = rp.life * 0.82;
-      ctx.strokeStyle = '#67d8ff';
-      ctx.lineWidth = 2.4;
+      ctx.globalAlpha = rp.life * 0.85;
+      ctx.strokeStyle = rp.color || '#67d8ff';
+      ctx.lineWidth = rp.color === '#ff6b6b' ? 3.0 : 2.4;
       ctx.beginPath();
       ctx.ellipse(rp.x, rp.y, rp.r, rp.r * 0.55, 0, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
 
-    // 2) Only draw the arching front half & fluke of the whale tail in foreground while slapping a key,
-    // keeping the waist root strictly behind her body & keyboard bezel!
+    // 2) Arching front half & fluke of the whale tail in foreground while slapping
     if (this.tail.phase > 0.12) {
       const tipX = tailRoot.x + this.tail.relX;
       const tipY = tailRoot.y + this.tail.relY;
@@ -926,7 +1690,7 @@ export class DaFeiYuRenderer {
       );
     }
 
-    // 3) Pure round chibi hands (covering closed eyes in privacyMode!)
+    // 3) Smoothly blended hand targets + critically-damped 2nd-order velocity spring!
     const leftTyping =
       !layout.privacyMode &&
       !mouseMode &&
@@ -939,6 +1703,10 @@ export class DaFeiYuRenderer {
     let lTargetY: number;
     let rTargetX: number;
     let rTargetY: number;
+    const baseReach = mouseMode ? (layout.is108 ? 96 : 88) : 72;
+    const targetArmReach = baseReach * (1 - rageW) + 96 * rageW;
+    this.armReachCurrent += (targetArmReach - this.armReachCurrent) * (1 - Math.exp(-16 * dt));
+
     if (layout.privacyMode) {
       const eyeL = g.spritePointToWorld(0.390, 0.476);
       const eyeR = g.spritePointToWorld(0.598, 0.476);
@@ -947,42 +1715,101 @@ export class DaFeiYuRenderer {
       lTargetY = eyeL.y + shyBob;
       rTargetX = eyeR.x;
       rTargetY = eyeR.y - shyBob;
-    } else if (isHappy) {
-      const cheer = Math.sin(now * 0.016) * 5.0;
-      lTargetX = shL.x - 14;
-      lTargetY = shL.y + 4 + cheer;
-      rTargetX = shR.x + 14;
-      rTargetY = shR.y + 4 - cheer;
     } else {
+      // Base calm / typing / mouse / sleep / yawn blended target
+      const sleepBob = Math.sin(this.sleepBreathPhase) * 1.6;
+      const restLX = (shL.x - 15) * (1 - sleepP) + (shL.x - 10) * sleepP;
+      const restLY = (shL.y + 34) * (1 - sleepP) + (shL.y + 40 + sleepBob) * sleepP;
+      const restRX = (shR.x + 15) * (1 - sleepP) + (shR.x + 10) * sleepP;
+      const restRY = (shR.y + 34) * (1 - sleepP) + (shR.y + 40 + sleepBob) * sleepP;
+
+      let calmLX = restLX;
+      let calmLY = restLY;
+      let calmRX = restRX;
+      let calmRY = restRY;
+
       if (mouseMode) {
         const pressOff = layout.mouseLeft || layout.mouseRight ? 2.5 : 0;
-        lTargetX = layout.mouseBtnX;
-        lTargetY = layout.mouseBtnY + pressOff;
+        calmLX = layout.mouseBtnX;
+        calmLY = layout.mouseBtnY + pressOff;
       } else if (leftTyping) {
-        lTargetX = this.leftHand.tx;
-        lTargetY = this.leftHand.ty;
-      } else {
-        lTargetX = shL.x - 15;
-        lTargetY = shL.y + 34;
+        calmLX = this.leftHand.tx;
+        calmLY = this.leftHand.ty;
       }
       if (rightTyping) {
-        rTargetX = this.rightHand.tx;
-        rTargetY = this.rightHand.ty;
+        calmRX = this.rightHand.tx;
+        calmRY = this.rightHand.ty;
+      }
+
+      // Smoothly layer yawn stretch & mouth-cover when hands are free
+      if (this.yawnHandWeight > 0.005) {
+        const yw = this.yawnHandWeight;
+        const mouthCover = g.spritePointToWorld(0.545, 0.585);
+        const flutter = Math.sin(now * 0.016) * 1.4 * yw;
+        if (!mouseMode && !leftTyping) {
+          calmLX += (-10 * yw);
+          calmLY += (-20 * yw);
+        }
+        if (!rightTyping) {
+          calmRX = calmRX * (1 - yw) + mouthCover.x * yw;
+          calmRY = calmRY * (1 - yw) + (mouthCover.y + flutter) * yw;
+        }
+      }
+
+      // Smoothly layer happy cheer pose
+      if (happyW > 0.005) {
+        const cheer = Math.sin(now * 0.016) * 5.0;
+        calmLX = calmLX * (1 - happyW) + (shL.x - 14) * happyW;
+        calmLY = calmLY * (1 - happyW) + (shL.y + 4 + cheer) * happyW;
+        calmRX = calmRX * (1 - happyW) + (shR.x + 14) * happyW;
+        calmRY = calmRY * (1 - happyW) + (shR.y + 4 - cheer) * happyW;
+      }
+
+      // Smoothly layer continuous 3-beat rage desk-slam trajectory
+      if (rageW > 0.005) {
+        const pose = this.computeRageSlamPose(this.rageVisualElapsed);
+        const slamLX = layout.kbCenterX - (layout.is108 ? 64 : 48);
+        const slamRX = layout.kbCenterX + (layout.is108 ? 58 : 44);
+        const slamY = layout.kbCenterY - 2 + pose.deskPress * 2.5;
+        const upLX = shL.x - 20;
+        const upLY = shL.y - 36;
+        const upRX = shR.x + 20;
+        const upRY = shR.y - 36;
+        const tremble =
+          Math.sin(now * 0.078) * (1.8 * pose.deskPress + 1.8 * pose.huffBlend);
+
+        const rageLX = slamLX + (upLX - slamLX) * pose.fistLift + tremble;
+        const rageLY = slamY + (upLY - slamY) * pose.fistLift;
+        const rageRX = slamRX + (upRX - slamRX) * pose.fistLift - tremble;
+        const rageRY = slamY + (upRY - slamY) * pose.fistLift;
+
+        lTargetX = calmLX * (1 - rageW) + rageLX * rageW;
+        lTargetY = calmLY * (1 - rageW) + rageLY * rageW;
+        rTargetX = calmRX * (1 - rageW) + rageRX * rageW;
+        rTargetY = calmRY * (1 - rageW) + rageRY * rageW;
       } else {
-        rTargetX = shR.x + 15;
-        rTargetY = shR.y + 34;
+        lTargetX = calmLX;
+        lTargetY = calmLY;
+        rTargetX = calmRX;
+        rTargetY = calmRY;
       }
     }
 
-    const hLerp = 1 - Math.exp(-26 * dt);
-    this.leftHand.x += (lTargetX - this.leftHand.x) * hLerp;
-    this.leftHand.y += (lTargetY - this.leftHand.y) * hLerp;
-    this.rightHand.x += (rTargetX - this.rightHand.x) * hLerp;
-    this.rightHand.y += (rTargetY - this.rightHand.y) * hLerp;
-    this.leftHand.squash *= Math.exp(-14 * dt);
-    this.rightHand.squash *= Math.exp(-14 * dt);
+    // Critically-damped 2nd-order velocity spring for organic, corner-free hand trajectories!
+    const omega = 28 + 12 * rageW;
+    const damp = 2 * 0.90 * omega;
+    const stepHand = (h: HandState, tx: number, ty: number) => {
+      const ax = (tx - h.x) * (omega * omega) - h.vx * damp;
+      const ay = (ty - h.y) * (omega * omega) - h.vy * damp;
+      h.vx += ax * dt;
+      h.vy += ay * dt;
+      h.x += h.vx * dt;
+      h.y += h.vy * dt;
+      h.squash *= Math.exp(-14 * dt);
+    };
+    stepHand(this.leftHand, lTargetX, lTargetY);
+    stepHand(this.rightHand, rTargetX, rTargetY);
 
-    const maxMouseReach = layout.is108 ? 96 : 88;
     this.drawChubbyArm(
       ctx,
       shL.x,
@@ -991,7 +1818,7 @@ export class DaFeiYuRenderer {
       this.leftHand.y,
       'left',
       this.leftHand.squash,
-      mouseMode ? maxMouseReach : 72,
+      this.armReachCurrent,
     );
     this.drawChubbyArm(
       ctx,
@@ -1001,15 +1828,61 @@ export class DaFeiYuRenderer {
       this.rightHand.y,
       'right',
       this.rightHand.squash,
-      mouseMode ? 86 : 72,
+      mouseMode ? Math.max(86, this.armReachCurrent * 0.9) : this.armReachCurrent,
     );
 
-    // 4) Water droplets & hearts
+    // 4) Particles: bubbles, sleepy Zzz, steam clouds, rage sparks & droplets/hearts
     for (const p of this.particles) {
       ctx.save();
-      ctx.globalAlpha = Math.max(0, p.life);
-      ctx.font = '14px sans-serif';
-      ctx.fillText(p.kind === 'heart' ? '💙' : '💧', p.x, p.y);
+      const alpha = Math.max(0, Math.min(1, p.life));
+      ctx.globalAlpha = alpha;
+      if (p.kind === 'bubble') {
+        const r = p.size ?? 5.5;
+        const bGrad = ctx.createRadialGradient(p.x - r * 0.3, p.y - r * 0.3, r * 0.1, p.x, p.y, r);
+        bGrad.addColorStop(0, 'rgba(255, 255, 255, 0.65)');
+        bGrad.addColorStop(0.6, 'rgba(156, 226, 255, 0.25)');
+        bGrad.addColorStop(1, 'rgba(120, 208, 255, 0.68)');
+        ctx.fillStyle = bGrad;
+        ctx.strokeStyle = 'rgba(148, 224, 255, 0.9)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(p.x - r * 0.32, p.y - r * 0.32, Math.max(1.0, r * 0.22), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'z') {
+        const sz = Math.round(p.size ?? 13);
+        ctx.font = `700 ${sz}px "Segoe UI", system-ui, sans-serif`;
+        ctx.strokeStyle = 'rgba(28, 52, 108, 0.72)';
+        ctx.lineWidth = 2.6;
+        ctx.lineJoin = 'round';
+        ctx.strokeText('z', p.x, p.y);
+        ctx.fillStyle = '#b8ebff';
+        ctx.fillText('z', p.x, p.y);
+      } else if (p.kind === 'steam') {
+        const r = p.size ?? 8;
+        ctx.fillStyle = 'rgba(255, 250, 252, 0.78)';
+        ctx.strokeStyle = 'rgba(180, 192, 220, 0.45)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 0.72, 0, Math.PI * 2);
+        ctx.arc(p.x - r * 0.45, p.y + r * 0.15, r * 0.52, 0, Math.PI * 2);
+        ctx.arc(p.x + r * 0.45, p.y + r * 0.18, r * 0.52, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (p.kind === 'anger') {
+        ctx.font = '15px sans-serif';
+        ctx.fillText('💢', p.x, p.y);
+      } else if (p.kind === 'spark') {
+        ctx.font = '14px sans-serif';
+        ctx.fillText('⚡', p.x, p.y);
+      } else {
+        ctx.font = '14px sans-serif';
+        ctx.fillText(p.kind === 'heart' ? '💙' : '💧', p.x, p.y);
+      }
       ctx.restore();
     }
   }

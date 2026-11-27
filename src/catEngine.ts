@@ -1027,6 +1027,21 @@ export class KuroCatEngine {
       privacyTypingAt: this.privacyTypingAt,
       is108: this.keyboardLayout === '108',
       peekAmount: Math.max(0, Math.min(1, this.peekAmount)),
+      asleep: this.asleep,
+      sleepAmount: this.sleepAmount,
+      onDeskSlam: (strength: number) => {
+        this.kbBounce = 1;
+        this.deskHopSpring.kick(strength * 14.5);
+        catAudio.playDeskSlam(strength);
+        this.wakeAction();
+      },
+      onBubblePop: () => {
+        catAudio.playBubblePop();
+      },
+      onYawnStart: () => {
+        catAudio.playYawnChime();
+        this.wakeAction();
+      },
     };
   }
 
@@ -1380,10 +1395,13 @@ export class KuroCatEngine {
       Math.abs(this.deskHopY) > 0.15 ||
       Math.abs(this.headsetSpring.v) > 0.02 ||
       Math.abs(this.headsetSpring.x - (this.headphonesOn ? 1 : 0)) > 0.01 ||
+      (this.catBreed === 'dafeiyu' && this.dafeiyu.getAnimationTier(now) === 'action') ||
       this.fxParticles.some((fx) => fx.kind !== 'z');
     if (hasActiveAction) return 'action';
 
-    if (this.sleepAmount > 0.95) return 'sleep';
+    if (this.sleepAmount > 0.95) {
+      return this.catBreed === 'dafeiyu' ? 'ambient' : 'sleep';
+    }
 
     const hasAmbientMotion =
       now - this.lastAmbientAt < AMBIENT_RENDER_AFTER_MS ||
@@ -1395,7 +1413,9 @@ export class KuroCatEngine {
       Math.abs(this.dozeNod) > 0.02 ||
       (this.peekHover > 0.01 && this.peekHover < 0.99) ||
       Math.abs(this.peekHoverSpring.v) > 0.02 ||
-      (this.catBreed === 'dafeiyu' && this.peekAmount > 0.01 && this.peekAmount < 0.99) ||
+      (this.catBreed === 'dafeiyu' &&
+        ((this.peekAmount > 0.01 && this.peekAmount < 0.99) ||
+          this.dafeiyu.getAnimationTier(now) === 'ambient')) ||
       this.isBlinking ||
       Math.abs(this.eyeXSpring.v) > 0.02 ||
       Math.abs(this.eyeYSpring.v) > 0.02 ||
@@ -1652,12 +1672,17 @@ export class KuroCatEngine {
     this.earPerkSpring.kick(2.2);
   }
 
-  /** Interactive demo trigger: immediately shows airplane ears + 3-beat grumpy tail desk-thump! */
+  /** Interactive demo trigger: immediately shows airplane ears + 3-beat grumpy tail desk-thump (or DaFeiYu desk-slam rage)! */
   public triggerCrossDemo(): void {
     const now = performance.now();
     this.wakeCat(now, 'gentle');
     this.wakeAt = -10000;
     this.curiousUntil = -10000;
+    if (this.catBreed === 'dafeiyu') {
+      this.dafeiyu.triggerRage(now);
+      this.wakeAction(now);
+      return;
+    }
     this.annoy = 0.95;
     this.lastPokeAt = now;
     this.isCross = true;
@@ -1666,7 +1691,7 @@ export class KuroCatEngine {
     this.thumpPhase = 0;
   }
 
-  /** Interactive demo trigger: immediately curls into sleepy loaf with floating Zzz! */
+  /** Interactive demo trigger: immediately curls into sleepy loaf with floating Zzz (or DaFeiYu bubble-sleep)! */
   public triggerSleepDemo(): void {
     const now = performance.now();
     this.wakeAction(now);
@@ -1690,13 +1715,18 @@ export class KuroCatEngine {
     this.petEnergy = Math.max(this.petEnergy, Math.min(3.5, 0.8 + durationMs / 1000));
   }
 
-  /** AI Companion trigger: gently wakes up the cat from sleep. */
+  /** AI Companion trigger: gently wakes up the cat/DaFeiYu from sleep. */
   public triggerWakeDemo(): void {
     const now = performance.now();
+    const wasSleeping = this.asleep || this.sleepAmount > 0.35;
     this.wakeCat(now, 'gentle');
     this.wakeAt = -10000;
     this.isCross = false;
     this.annoy = 0;
+    if (this.catBreed === 'dafeiyu' && !wasSleeping) {
+      this.dafeiyu.triggerYawn(now, () => catAudio.playYawnChime());
+      this.wakeAction(now);
+    }
   }
 
   /** AI Companion trigger: playful single tail pat on Enter/Space. */
@@ -1728,9 +1758,21 @@ export class KuroCatEngine {
     this.startIdleVignette('doze', 3500);
   }
 
-  /** Interactive demo trigger: big cozy feline yawn ("打哈欠") with round pink mouth & tongue! */
+  /** Interactive demo trigger: big cozy feline/DaFeiYu yawn ("打哈欠")! */
   public triggerYawnDemo(): void {
+    if (this.catBreed === 'dafeiyu') {
+      const now = performance.now();
+      this.wakeCat(now, 'gentle');
+      this.dafeiyu.triggerYawn(now, () => catAudio.playYawnChime());
+      this.wakeAction(now);
+      return;
+    }
     this.startIdleVignette('yawn', 2500);
+  }
+
+  /** Returns DaFeiYu's current sustained-typing rage meter (0..1) for live HUD/debugging. */
+  public getDaFeiYuRageMeter(): number {
+    return this.dafeiyu.getRageMeter();
   }
 
   /** Interactive demo trigger: big satisfying keyboard stretch ("伸懒腰")! */
@@ -2703,20 +2745,24 @@ export class KuroCatEngine {
 
     const sleepAfterMs = this.embedded ? 20_000 : 28_000;
     const idleMs = now - this.lastInputAt;
+    const dafeiyuRaging = this.catBreed === 'dafeiyu' && this.dafeiyu.isRaging(now);
+    const dafeiyuYawning = this.catBreed === 'dafeiyu' && this.dafeiyu.isYawning(now);
     const blockingSleep =
       scruffWanted ||
       peekWanted ||
       boopActive ||
       chinActive ||
+      dafeiyuRaging ||
+      dafeiyuYawning ||
       this.petEnergy >= 0.15 ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
-    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
+    if (!this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
       this.asleep = true;
       this.isCross = false;
       this.idleAct = null;
       this.nextZAt = now + 900;
     }
-    const wantSleep = isCatMode && this.asleep && !this.privacyMode && !scruffWanted ? 1 : 0;
+    const wantSleep = this.asleep && !this.privacyMode && !scruffWanted && !dafeiyuRaging ? 1 : 0;
     this.sleepAmount += (wantSleep - this.sleepAmount) * (1 - Math.exp(-(wantSleep ? 1.5 : 6.5) * dt));
     if (this.sleepAmount < 0.002 && !wantSleep) this.sleepAmount = 0;
 
