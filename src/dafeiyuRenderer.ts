@@ -237,6 +237,29 @@ export class DaFeiYuRenderer {
     return t * t * (3 - 2 * t);
   }
 
+  /**
+   * Exact analytical critically-damped spring step (x'' + 2*w*x' + w^2*x = 0).
+   * Unconditionally stable for ANY dt (10 FPS sleep / 15 FPS idle / 60-240 FPS active)
+   * with smooth C1 velocity continuity and zero numerical oscillation or idle twitching!
+   */
+  private static stepCriticallyDamped(
+    pos: number,
+    vel: number,
+    target: number,
+    omega: number,
+    dt: number,
+  ): [number, number] {
+    const x = pos - target;
+    const exp = Math.exp(-omega * dt);
+    const vPlusWx = vel + omega * x;
+    const nextX = (x + vPlusWx * dt) * exp;
+    const nextVel = (vel - vPlusWx * omega * dt) * exp;
+    if (Math.abs(nextX) < 1e-4 && Math.abs(nextVel) < 1e-3) {
+      return [target, 0];
+    }
+    return [target + nextX, nextVel];
+  }
+
   /** Continuous C1-smooth 3-beat desk-slam trajectory (zero discontinuities between windup, slams, and huffing). */
   private computeRageSlamPose(rageElapsed: number): {
     fistLift: number;
@@ -872,17 +895,27 @@ export class DaFeiYuRenderer {
       this.bodyDiveTarget = blendedCalmDive * (1 - rageW) + rageDive * rageW;
     }
 
-    const shiftAcc = (this.bodyShiftTarget - this.bodyShiftX) * 160 - this.bodyShiftVel * 18;
-    this.bodyShiftVel += shiftAcc * dt;
-    this.bodyShiftX += this.bodyShiftVel * dt;
-
-    const tiltAcc = (this.bodyTiltTarget - this.bodyTilt) * 180 - this.bodyTiltVel * 17;
-    this.bodyTiltVel += tiltAcc * dt;
-    this.bodyTilt += this.bodyTiltVel * dt;
-
-    const diveAcc = (this.bodyDiveTarget - this.bodyDiveY) * 145 - this.bodyDiveVel * 17.5;
-    this.bodyDiveVel += diveAcc * dt;
-    this.bodyDiveY += this.bodyDiveVel * dt;
+    [this.bodyShiftX, this.bodyShiftVel] = DaFeiYuRenderer.stepCriticallyDamped(
+      this.bodyShiftX,
+      this.bodyShiftVel,
+      this.bodyShiftTarget,
+      12.5,
+      dt,
+    );
+    [this.bodyTilt, this.bodyTiltVel] = DaFeiYuRenderer.stepCriticallyDamped(
+      this.bodyTilt,
+      this.bodyTiltVel,
+      this.bodyTiltTarget,
+      13.0,
+      dt,
+    );
+    [this.bodyDiveY, this.bodyDiveVel] = DaFeiYuRenderer.stepCriticallyDamped(
+      this.bodyDiveY,
+      this.bodyDiveVel,
+      this.bodyDiveTarget,
+      12.0,
+      dt,
+    );
 
     // 2a) Follow the pointer between glances at keys and tail slap targets.
     const lastClickTs = Math.max(this.lastMouseClickAt, layout.mouseClickAt || -10000);
@@ -1795,16 +1828,11 @@ export class DaFeiYuRenderer {
       }
     }
 
-    // Critically-damped 2nd-order velocity spring for organic, corner-free hand trajectories!
-    const omega = 28 + 12 * rageW;
-    const damp = 2 * 0.90 * omega;
+    // Exact analytical critically-damped spring: unconditionally stable at 15 FPS idle & 240 FPS active!
+    const omega = 24 + 12 * rageW;
     const stepHand = (h: HandState, tx: number, ty: number) => {
-      const ax = (tx - h.x) * (omega * omega) - h.vx * damp;
-      const ay = (ty - h.y) * (omega * omega) - h.vy * damp;
-      h.vx += ax * dt;
-      h.vy += ay * dt;
-      h.x += h.vx * dt;
-      h.y += h.vy * dt;
+      [h.x, h.vx] = DaFeiYuRenderer.stepCriticallyDamped(h.x, h.vx, tx, omega, dt);
+      [h.y, h.vy] = DaFeiYuRenderer.stepCriticallyDamped(h.y, h.vy, ty, omega, dt);
       h.squash *= Math.exp(-14 * dt);
     };
     stepHand(this.leftHand, lTargetX, lTargetY);
